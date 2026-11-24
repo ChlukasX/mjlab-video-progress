@@ -10,10 +10,11 @@ Contract:
   (usage on stderr, ``SystemExit`` with code 2), and ``--help`` exits 0.
 - ``watch``: sets up logging (``logging.basicConfig``, INFO, to stderr, with time, level and
   logger name), loads the config with ``load_config``, calls ``watch.start(cfg)``, logs
-  ``watching N run(s): <experiment>/<run>, ...`` and calls ``watch.watch(cfg, session)``.
+  ``watching N run(s): <experiment>/<run>, ...`` (N may be 0: the loop picks up trainings as
+  they start) and calls ``watch.watch(cfg, session)``.
   ``watch.start`` and ``watch.watch`` are looked up on the ``watch`` module when called.
 - ``watch -d`` (``--detach``) does the same up to and including ``start`` in the foreground, so
-  a config, discovery or lock error still shows in the terminal; then ``watchers.detach(log)``
+  a config or lock error still shows in the terminal; then ``watchers.detach(log)``
   (``--log PATH``, default ``watchers.default_log(config)``). The original process prints
   ``watcher <pid> started, log: <path>`` and returns 0; the detached one logs to that file and
   runs the loop as above. ``detach`` and the other ``watchers`` functions are looked up when
@@ -35,8 +36,8 @@ Contract:
   since the chat id is what it finds. No chat prints ``NO_CHATS`` (how to get a message to the
   bot, or the id from elsewhere); that, a ``ConfigError`` or a ``SinkError`` goes to stderr
   and returns 1.
-- A ``ConfigError`` (from the config or from ``start``, for example the Telegram token), a
-  ``DiscoveryError`` or a ``WatcherConflict`` prints ``error: <message>`` to stderr and
+- A ``ConfigError`` (from the config or from ``start``, for example the Telegram token) or a
+  ``WatcherConflict`` prints ``error: <message>`` to stderr and
   returns 1. Nothing else is caught, so a bug shows its traceback.
 - While ``watch.watch`` runs, SIGTERM is turned into ``SystemExit``, because Python's default
   SIGTERM ends the process without running ``render_checkpoint``'s ``finally`` and would leave
@@ -60,12 +61,7 @@ from mjlab_video_progress import telegram as telegram_module
 from mjlab_video_progress import watch as watch_module
 from mjlab_video_progress import watchers as watchers_module
 from mjlab_video_progress.config import Config, TelegramConfig, load_config
-from mjlab_video_progress.exceptions import (
-    ConfigError,
-    DiscoveryError,
-    SinkError,
-    WatcherConflict,
-)
+from mjlab_video_progress.exceptions import ConfigError, SinkError, WatcherConflict
 
 log = logging.getLogger(__name__)
 
@@ -197,7 +193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         cfg = load_config(args.config)
         session = watch_module.start(cfg)
-    except (ConfigError, DiscoveryError, WatcherConflict) as e:
+    except (ConfigError, WatcherConflict) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     if args.detach:

@@ -21,7 +21,7 @@ from mjlab_video_progress import watch as watch_module
 from mjlab_video_progress import watchers as watchers_module
 from mjlab_video_progress.config import load_config
 from mjlab_video_progress.discovery import Run
-from mjlab_video_progress.exceptions import ConfigError, RunDirNotFound, SinkError, WatcherConflict
+from mjlab_video_progress.exceptions import ConfigError, SinkError, WatcherConflict
 from mjlab_video_progress.watch import Session
 from mjlab_video_progress.watchers import Watcher, find_watchers
 
@@ -122,7 +122,6 @@ def test_invalid_config_names_the_key(config, capsys, monkeypatch, session):
 @pytest.mark.parametrize(
     "error",
     [
-        RunDirNotFound("no run dir under /x"),
         ConfigError("sinks.telegram: no token"),
         WatcherConflict("exp/run is already watched by pid 7"),
     ],

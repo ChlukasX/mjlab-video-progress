@@ -275,9 +275,11 @@ def test_start_seeds_the_state_from_the_stored_videos(wcfg, run, tmp_path):
     assert start(wcfg, {}, no_processes(tmp_path)).state == {run.run_dir: 300}
 
 
-def test_start_propagates_a_discovery_error(wcfg, tmp_path):  # the log root does not exist
-    with pytest.raises(DiscoveryError):
-        start(wcfg, {}, no_processes(tmp_path))
+def test_start_without_a_run_waits_for_one(wcfg, tmp_path, caplog):  # no log root, no process
+    with caplog.at_level(logging.INFO):
+        session = start(wcfg, {}, no_processes(tmp_path))
+    assert session.runs == [] and session.state == {} and session.locks == {}
+    assert "waiting for a training" in caplog.text
 
 
 def test_start_builds_a_telegram_sink_that_posts_with_the_token(wcfg, run, tmp_path):
@@ -466,7 +468,7 @@ def test_start_holds_the_run_lock_for_the_session(wcfg, run, tmp_path):
     session = start(wcfg, {}, no_processes(tmp_path))
     run_out = wcfg.output.dir / RUN_NAME
     assert lock_run(run_out) is None
-    for lock in session.locks:
+    for lock in session.locks.values():
         lock.close()
     assert lock_run(run_out) is not None
 
@@ -478,3 +480,93 @@ def test_start_refuses_a_run_another_watcher_holds(wcfg, run, tmp_path):
             start(wcfg, {}, no_processes(tmp_path))
     finally:
         held.close()
+
+
+# --- picking up and dropping runs ----------------------------------------------------------------
+
+
+class FakeDiscover:
+    """Stands in for discover_runs: returns (or raises) the next item, then repeats the last."""
+
+    def __init__(self, *results):
+        self.results = list(results)
+
+    def __call__(self):
+        result = self.results.pop(0) if len(self.results) > 1 else self.results[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+@pytest.fixture
+def sessions():
+    """Sessions a test registers here have their locks closed afterwards (they are per process)."""
+    made = []
+    yield made
+    for session in made:
+        for lock in session.locks.values():
+            lock.close()
+
+
+def test_watch_picks_up_a_new_run_and_drops_an_ended_one_after_its_last_poll(wcfg, run, sessions):
+    other = second_run(run)
+    add_checkpoints(run, 100)
+    add_checkpoints(other, 100)
+    session = Session([], {}, [], discover=FakeDiscover([run], [other]))
+    sessions.append(session)
+    render = FakeRender()
+    with pytest.raises(Stop):
+        watch_loop(wcfg, session, stopping_after(2, []), render)
+    rendered = [call[2].path.parent for call in render.calls]
+    assert rendered == [run.run_dir, other.run_dir]  # pass 2 still polled `run`, then dropped it
+    assert session.runs == [other] and list(session.state) == [other.run_dir]
+    assert list(session.locks) == [other.run_dir]
+    assert lock_run(wcfg.output.dir / RUN_NAME) is not None  # the dropped run's lock is free
+
+
+def test_refresh_seeds_a_new_run_from_its_stored_videos(wcfg, run, tmp_path, sessions):
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"video")
+    store_video(video, wcfg.output.dir, run.run_dir, 300)
+    session = Session([], {}, [], discover=FakeDiscover([run]))
+    sessions.append(session)
+    assert watch.refresh(wcfg, session) == []
+    assert session.state == {run.run_dir: 300}
+
+
+def test_refresh_keeps_the_runs_while_discovery_fails_and_logs_a_message_once(
+    wcfg, run, caplog, sessions
+):
+    session = Session([], {}, [], discover=FakeDiscover([run], DiscoveryError("no training")))
+    sessions.append(session)
+    watch.refresh(wcfg, session)
+    with caplog.at_level(logging.INFO):
+        assert watch.refresh(wcfg, session) == [] and watch.refresh(wcfg, session) == []
+    assert session.runs == [run]
+    assert caplog.text.count("no training") == 1
+
+
+def test_refresh_skips_a_run_another_watcher_holds_until_it_is_free(wcfg, run, caplog, sessions):
+    held = lock_run(wcfg.output.dir / RUN_NAME)
+    session = Session([], {}, [], discover=FakeDiscover([run]))
+    sessions.append(session)
+    with caplog.at_level(logging.WARNING):
+        watch.refresh(wcfg, session)
+        watch.refresh(wcfg, session)
+    assert session.runs == []
+    assert caplog.text.count(f"{RUN_NAME} is already watched") == 1
+    held.close()
+    watch.refresh(wcfg, session)
+    assert session.runs == [run]
+
+
+def test_a_failing_refresh_is_logged_and_the_runs_are_still_polled(wcfg, run, caplog):
+    def broken():
+        raise Bug("discovery blew up")
+
+    add_checkpoints(run, 100)
+    session = Session([run], {run.run_dir: None}, [], discover=broken)
+    render = FakeRender()
+    with caplog.at_level(logging.ERROR), pytest.raises(Stop):
+        watch_loop(wcfg, session, stopping_after(1, []), render)
+    assert len(render.calls) == 1 and "discovery blew up" in caplog.text

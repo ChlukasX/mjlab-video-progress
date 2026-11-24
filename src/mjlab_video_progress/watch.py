@@ -3,25 +3,34 @@
 Contract:
 
 - ``start(cfg, environ=None, proc_root=Path("/proc"), post=urlopen_post)`` returns a
-  ``Session(runs, state, sinks, locks)``. In this order it: reads the Telegram token if
+  ``Session(runs, state, sinks, locks, discover)``. In this order it: reads the Telegram token if
   ``cfg.sinks.telegram`` is set (``read_token``; a problem raises ``ConfigError``) and, when the
   token came from the environment (no ``token_file``), removes that variable from ``environ``
-  (``os.environ`` by default) so ``play`` never inherits it; discovers the runs once with
-  ``discover_runs(cfg.watch.log_root, cfg.watch.task, proc_root)`` (a ``DiscoveryError``
-  propagates); takes each run's lock (``watchers.lock_run`` on its output dir; if another watcher
+  (``os.environ`` by default) so ``play`` never inherits it; sets ``discover`` to
+  ``discover_runs(cfg.watch.log_root, cfg.watch.task, proc_root)`` and calls it once. A
+  ``DiscoveryError`` is logged and the session starts with no run (it waits for a training);
+  otherwise it takes each run's lock (``watchers.lock_run`` on its output dir; if another watcher
   holds one, it releases the ones it took and raises ``WatcherConflict`` naming the run and the
-  holder's pid from ``watchers.find_watchers``); seeds ``state[run_dir]`` with
-  ``last_stored_iteration(cfg.output.dir, run_dir)`` for each run (``None`` when nothing is
-  stored); and builds the sinks list: one callable for Telegram when configured (using ``post``),
-  none otherwise. ``Session.locks`` keeps the lock files open for as long as the session lives.
+  holder's pid from ``watchers.find_watchers``) and seeds ``state[run_dir]`` with
+  ``last_stored_iteration(cfg.output.dir, run_dir)`` (``None`` when nothing is stored). It builds
+  the sinks list: one callable for Telegram when configured (using ``post``), none otherwise.
+  ``Session.locks`` maps each run dir to its open lock file, held while the run is watched.
   The Telegram sink is a closure, not a ``functools.partial``, so ``repr(session)`` never contains
   the token.
+- ``refresh(cfg, session)`` calls ``session.discover()`` (nothing when it is ``None``, as in a
+  hand-built session) and adds each run not yet watched whose lock it gets, seeded as in
+  ``start``. A run another watcher holds is skipped (warned once per run) and tried again on the
+  next refresh. It returns the watched runs discovery no longer finds (their training ended)
+  without removing them. A ``DiscoveryError`` (no training, or one still building its env) means
+  no change and returns ``[]``; it is logged at INFO when its message changes.
 - ``watch(cfg, session, sleep=time.sleep, render=render_checkpoint)`` loops forever: each pass
-  calls ``poll_run`` for every run in ``session.runs`` order, one at a time (renders never
-  overlap), then ``sleep(cfg.watch.poll_seconds)``. An ``Exception`` from one run's pass is logged
-  with its traceback and the loop goes on with the next run and the next pass; nothing else is
-  caught, so ``KeyboardInterrupt`` and ``SystemExit`` (Ctrl-C, SIGTERM) end it, and
-  ``render_checkpoint`` stops its ``play`` on the way out. It never returns normally.
+  calls ``refresh``, then ``poll_run`` for every run in ``session.runs`` order, one at a time
+  (renders never overlap), then drops the runs ``refresh`` returned (after that last poll, so a
+  checkpoint saved just before the training ended is not missed; state and lock released), then
+  ``sleep(cfg.watch.poll_seconds)``. An ``Exception`` from ``refresh`` or one run's pass is logged
+  with its traceback and the loop goes on; nothing else is caught, so ``KeyboardInterrupt`` and
+  ``SystemExit`` (Ctrl-C, SIGTERM) end it, and ``render_checkpoint`` stops its ``play`` on the
+  way out. It never returns normally.
 
 - ``poll_run(cfg, run, state, sinks, render=render_checkpoint)`` does one pass for one run.
   ``state`` maps ``run.run_dir`` to the last iteration handled (a missing key means none yet) and
@@ -59,10 +68,17 @@ import time
 from collections.abc import Callable, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import IO
 
 from mjlab_video_progress.config import Config, RenderConfig
 from mjlab_video_progress.discovery import Run, discover_runs
-from mjlab_video_progress.exceptions import GpuError, RenderError, SinkError, WatcherConflict
+from mjlab_video_progress.exceptions import (
+    DiscoveryError,
+    GpuError,
+    RenderError,
+    SinkError,
+    WatcherConflict,
+)
 from mjlab_video_progress.gpu import free_mib
 from mjlab_video_progress.render import render_checkpoint
 from mjlab_video_progress.scan import Checkpoint, next_due, scan_checkpoints
@@ -137,12 +153,15 @@ def poll_run(
         )
 
 
-@dataclass(frozen=True)
+@dataclass
 class Session:
     runs: list[Run]
     state: dict[Path, int | None]
     sinks: list[Sink]
-    locks: list = field(default_factory=list)  # open lock files: closing one frees its run
+    locks: dict[Path, IO[bytes]] = field(default_factory=dict)  # closing one frees its run
+    discover: Callable[[], list[Run]] | None = None  # None: the runs never change
+    last_error: str | None = field(default=None, repr=False)  # discovery, logged when it changes
+    refused: set[Path] = field(default_factory=set, repr=False)  # held elsewhere, warned once
 
 
 def start(
@@ -163,17 +182,34 @@ def start(
             deliver_telegram(telegram, token, delivery, post)
 
         sinks.append(send)
-    runs = discover_runs(cfg.watch.log_root, cfg.watch.task, proc_root)
-    locks = []
+
+    def discover() -> list[Run]:
+        return discover_runs(cfg.watch.log_root, cfg.watch.task, proc_root)
+
+    session = Session([], {}, sinks, discover=discover)
+    try:
+        runs = discover()
+    except DiscoveryError as e:
+        log.info("no run to watch yet, waiting for a training: %s", e)
+        session.last_error = str(e)
+        return session
     for run in runs:
-        lock = lock_run(run_output_dir(cfg.output.dir, run.run_dir))
-        if lock is None:
-            for held in locks:
+        if not _take(cfg, session, run):
+            for held in session.locks.values():
                 held.close()
             raise WatcherConflict(_conflict(run_output_dir(cfg.output.dir, run.run_dir), run))
-        locks.append(lock)
-    state = {run.run_dir: last_stored_iteration(cfg.output.dir, run.run_dir) for run in runs}
-    return Session(runs, state, sinks, locks)
+    return session
+
+
+def _take(cfg: Config, session: Session, run: Run) -> bool:
+    """Lock, seed and add the run; False when another watcher holds it."""
+    lock = lock_run(run_output_dir(cfg.output.dir, run.run_dir))
+    if lock is None:
+        return False
+    session.runs.append(run)
+    session.locks[run.run_dir] = lock
+    session.state[run.run_dir] = last_stored_iteration(cfg.output.dir, run.run_dir)
+    return True
 
 
 def _conflict(run_out: Path, run: Run) -> str:
@@ -183,6 +219,40 @@ def _conflict(run_out: Path, run: Run) -> str:
     return f"{run_name(run)} is already watched{by} (see `mjlab-video-progress ps`)"
 
 
+def refresh(cfg: Config, session: Session) -> list[Run]:
+    if session.discover is None:
+        return []
+    try:
+        found = session.discover()
+    except DiscoveryError as e:
+        if str(e) != session.last_error:
+            log.info("no new run: %s", e)
+            session.last_error = str(e)
+        return []
+    session.last_error = None
+    watched = {run.run_dir for run in session.runs}
+    for run in found:
+        if run.run_dir in watched:
+            continue
+        if _take(cfg, session, run):
+            session.refused.discard(run.run_dir)
+            log.info("now watching %s", run_name(run))
+        elif run.run_dir not in session.refused:
+            session.refused.add(run.run_dir)
+            log.warning("skipping %s", _conflict(run_output_dir(cfg.output.dir, run.run_dir), run))
+    found_dirs = {run.run_dir for run in found}
+    return [run for run in session.runs if run.run_dir not in found_dirs]
+
+
+def _drop(session: Session, run: Run) -> None:
+    session.runs.remove(run)
+    session.state.pop(run.run_dir, None)
+    lock = session.locks.pop(run.run_dir, None)
+    if lock is not None:
+        lock.close()
+    log.info("stopped watching %s: its training is no longer found", run_name(run))
+
+
 def watch(
     cfg: Config,
     session: Session,
@@ -190,9 +260,16 @@ def watch(
     render: Render = render_checkpoint,
 ) -> None:
     while True:
+        try:
+            gone = refresh(cfg, session)
+        except Exception:  # e.g. an output dir it cannot create: try again next pass
+            log.exception("looking for new runs failed")
+            gone = []
         for run in session.runs:
             try:
                 poll_run(cfg, run, session.state, session.sinks, render)
             except Exception:  # a bug costs this pass of this run, not the watcher
                 log.exception("pass for %s failed", run_name(run))
+        for run in gone:  # after their last poll: a checkpoint saved at the end still counts
+            _drop(session, run)
         sleep(cfg.watch.poll_seconds)

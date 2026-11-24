@@ -143,16 +143,24 @@ Needs `ffmpeg` and `ffprobe` on `PATH`. Python `>=3.11` (`tomllib` from the stan
   `stop(pids, ...)` sends SIGTERM and waits up to 30 s (a zombie counts as gone), returning the
   pids still running; no SIGKILL, since a killed watcher leaves `play` running.
 - `watch.py`: `start(cfg, environ, proc_root, post)` returns a `Session(runs, state, sinks,
-  locks)`: it reads the Telegram token (`read_token`; `ConfigError` on a problem) and, when it
+  locks, discover)`: it reads the Telegram token (`read_token`; `ConfigError` on a problem) and, when it
   came from the environment, removes that variable from `environ` (`os.environ` by default) so
-  `play` never inherits it; discovers the runs once (`discover_runs`; `DiscoveryError`
-  propagates); takes each run's lock (`lock_run`; a held one releases the others and raises
+  `play` never inherits it; sets `discover` to a `discover_runs` closure and calls it (a
+  `DiscoveryError` is logged and the session starts with no run, waiting for a training); takes
+  each run's lock (`lock_run`; a held one releases the others and raises
   `WatcherConflict` naming the run and the holder's pid); seeds
-  `state[run_dir]` from `last_stored_iteration`; and builds the sink callables. The Telegram sink is
+  `state[run_dir]` from `last_stored_iteration`; and builds the sink callables. `locks` maps run
+  dir to open lock file. The Telegram sink is
   a closure, not a `partial`, so `repr(session)` never shows the token.
-  `watch(cfg, session, sleep, render)` loops forever: every pass calls `poll_run` for each run in
-  order, one at a time, then `sleep(poll_seconds)`. An `Exception` from one run's pass is logged
-  with its traceback and the loop goes on; `KeyboardInterrupt` and `SystemExit` end it.
+  `refresh(cfg, session)` rediscovers: it locks, seeds and adds each new run (one held by another
+  watcher is warned about once and retried every pass) and returns the watched runs no longer
+  found, without removing them; a `DiscoveryError` changes nothing (logged when its message
+  changes); `discover=None` (a hand-built session) does nothing.
+  `watch(cfg, session, sleep, render)` loops forever: every pass calls `refresh`, then `poll_run`
+  for each run in order, one at a time, then drops the runs `refresh` returned (after their last
+  poll; state and lock released), then `sleep(poll_seconds)`. An `Exception` from `refresh` or one
+  run's pass is logged with its traceback and the loop goes on; `KeyboardInterrupt` and
+  `SystemExit` end it.
   `poll_run(cfg, run, state, sinks, render=render_checkpoint)` is one pass for one run. `state`
   maps `run_dir` to the last iteration handled and is updated in place. When `next_due` picks a
   checkpoint it first asks the GPU gate (`free_mib`, looked up on the module at call time): below
@@ -177,9 +185,9 @@ Needs `ffmpeg` and `ffprobe` on `PATH`. Python `>=3.11` (`tomllib` from the stan
   worked (1 also for no sink). No discovery, no render, the environment is left alone.
   `watch --config PATH` logs INFO to stderr, loads the config, calls
   `watch.start`, logs `watching N run(s): ...` and runs `watch.watch`. With `-d` (and optional
-  `--log PATH`, an argparse error without `-d`) it detaches after `start`, so config, discovery and
-  lock errors still reach the terminal; the original process prints `watcher <pid> started, log:
-  <path>` and exits 0. A `ConfigError`, `DiscoveryError` or `WatcherConflict` prints
+  `--log PATH`, an argparse error without `-d`) it detaches after `start`, so config and lock
+  errors still reach the terminal; the original process prints `watcher <pid> started, log:
+  <path>` and exits 0. A `ConfigError` or `WatcherConflict` prints
   `error: <message>` and returns 1; any other exception shows its
   traceback. While the loop runs SIGTERM is turned into `SystemExit` (the old handler is restored
   afterwards), and `KeyboardInterrupt` and `SystemExit` end the loop with exit code 0, after
@@ -283,9 +291,14 @@ Watch, by design:
 - The `--device` index is passed to `nvidia-smi --id` as is. `CUDA_VISIBLE_DEVICES` or
   `CUDA_DEVICE_ORDER` (CUDA orders fastest first by default, `nvidia-smi` by PCI bus) can make
   them name different GPUs on a multi-GPU machine; not handled.
-- Runs are discovered once at start. If the training process starts later, or ends, `watch` does
-  not notice; it polls the run dirs it found until it is stopped (final-checkpoint detection is
-  deferred).
+- Runs are rediscovered every pass, so one watcher follows every `train` process of the user as
+  they start and end. A run is dropped when discovery succeeds without it (its training ended,
+  or the fallback's newest dir changed); its last poll happens first, but a final checkpoint
+  that is not due is not rendered (final-checkpoint detection is deferred). While discovery
+  fails (between trainings, without `watch.log_root`) the old runs stay watched.
+- A training still building its env has no run dir yet: it is picked up a pass or more later,
+  and while other trainings run, `discover_runs` warns `skipping training process` every pass
+  until then. A process whose run dir is never found (multi-GPU) warns every pass forever.
 - `watch` relies on its caller to turn SIGTERM into an exception (`SystemExit`): Python's default
   SIGTERM ends the process without running `render_checkpoint`'s `finally`, which would leave
   `play` running. The CLI installs that handler; anything else that calls `watch` must too.
@@ -296,10 +309,10 @@ Watchers (`watch -d`, `ps`, `stop`), by design:
 
 - One watcher per run, enforced by the `flock` on `.watch.lock` in the run's output dir. The lock
   is per output dir: two watchers with different `output.dir` on the same run are not stopped.
-- Discovery takes any live `train` process of the user before `watch.log_root`, so a config whose
-  own training has ended latches onto another user run; the lock then refuses it if that run is
-  already watched (seen live on 2026-11-12 before the lock existed). Not fixed: discovery does not
-  filter processes by `log_root`.
+- Discovery takes every live `train` process of the user before `watch.log_root`: one watcher
+  follows all of them (the point of rediscovery). Two watchers (different configs) both pick up
+  each new training; whichever locks it first renders it, the other warns once and skips it.
+  Not filtered by `log_root`.
 - `ps` only sees watchers of this version (they hold the lock); an older watcher is invisible.
   It sees only the user's own processes. `play` does not inherit the lock (Python opens files
   non-inheritable and `subprocess` closes other fds on exec); `detach`'s `fork` does keep it.
@@ -334,8 +347,8 @@ Telegram sink (`telegram.py`, `sinks.py`); and the startup and polling loop (`st
 `ps` and `stop` (`watchers.py`, `cli.py`). Unit tests (`tests/test_config.py` 65,
 `tests/test_discovery.py` 58,
 `tests/test_scan.py` 20, `tests/test_render.py` 30, `tests/test_store.py` 9,
-`tests/test_telegram.py` 45, `tests/test_watch.py` 38, `tests/test_cli.py` 35,
-`tests/test_gpu.py` 15, `tests/test_watchers.py` 6; 321 passing on
+`tests/test_telegram.py` 45, `tests/test_watch.py` 43, `tests/test_cli.py` 34,
+`tests/test_gpu.py` 15, `tests/test_watchers.py` 6; 325 passing on
 Linux, none skipped, plus ruff clean). The two real-`/proc` tests (process listing smoke test,
 run-dir lookup via the real `cwd` link) skip on macOS and pass on Linux. The CLI tests patch out
 `start` and `watch`, plus two run the real CLI in a subprocess against a fake `play` and send it
@@ -355,7 +368,8 @@ Real runs (Linux, 2026-11-12): `watch` ran from the CLI against two live mjlab t
 iterations 27300, 27800, 28300 (first run) and 24450 (second run); each video was stored and
 arrived in Telegram, with no warning in the logs. `find_train_processes` and `find_run_dir`
 found the live resumed run through the real `/proc` (checked by hand afterwards; the logs do not
-say whether `start` used the process or the directory fallback). That is the whole extent of the
+say whether `start` used the process or the directory fallback). Rediscovery (`refresh`: picking up a new training, dropping an ended one) has
+only run in unit tests with a fake `discover`. That is the whole extent of the
 real-world check: a handful of renders on one machine, never two at once. Not seen live: a
 failing render, a timeout, a SIGKILL escalation, a Telegram error answer, a checkpoint caught
 mid-write by the scan (the zip end record check was only tried by truncating a file on macOS),

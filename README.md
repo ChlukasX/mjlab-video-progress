@@ -96,7 +96,7 @@ variable named in `token_env`); `play` never sees it. Videos over 50 MB are not 
 
 ### 5. Run
 
-Once the training has created its run directory:
+Start it once; it keeps running across trainings:
 
 ```bash
 mjlab-video-progress watch --config ~/.config/mjlab-video-progress/progress.toml -d
@@ -109,8 +109,9 @@ mjlab-video-progress stop PID    # or --all
 keeps the terminal; Ctrl-C or SIGTERM stops it, including a render in progress. A second watcher
 on the same run is refused.
 
-- It finds your running `train` process once at start (falling back to `watch.log_root`), and
-  keeps polling that run until stopped.
+- Every poll it looks for your running `train` processes (falling back to the newest run under
+  `watch.log_root`): a new training is picked up once its run directory exists, an ended one is
+  dropped. It can be started before any training.
 - Videos land in `<output.dir>/<experiment>/<run>/iter_000500/video.mp4`; after a restart it
   continues after the last one.
 - Failures are logged as warnings and not retried. A run's last `play` output is in
