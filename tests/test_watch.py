@@ -16,6 +16,7 @@ from mjlab_video_progress.config import (
     RenderConfig,
     SinksConfig,
     TelegramConfig,
+    Trigger,
     WatchConfig,
 )
 from mjlab_video_progress.discovery import Run
@@ -81,10 +82,12 @@ class FakeRender:
 
 
 class FakeSink:
-    def __init__(self, raises=None):
-        self.raises, self.deliveries = raises, []
+    """Quacks like sinks.Sink: name, trigger, send."""
 
-    def __call__(self, delivery):
+    def __init__(self, raises=None, trigger=None, name="fake"):
+        self.raises, self.trigger, self.name, self.deliveries = raises, trigger, name, []
+
+    def send(self, delivery):
         self.deliveries.append(delivery)
         if self.raises:
             raise self.raises
@@ -131,6 +134,80 @@ def test_several_due_renders_only_the_newest(cfg, run):
     render = FakeRender()
     poll_run(cfg, run, {}, [FakeSink()], render)
     assert [call[2].iteration for call in render.calls] == [500]
+
+
+# --- per-sink triggers --------------------------------------------------------------------------
+
+
+def test_only_the_due_sinks_get_the_video(cfg, run):  # cfg.watch.every is 100
+    add_checkpoints(run, 500)
+    every_500, every_1000 = (
+        FakeSink(trigger=Trigger(every=500)),
+        FakeSink(trigger=Trigger(every=1000)),
+    )
+    inherits, render, state = FakeSink(), FakeRender(), {run.run_dir: 400}
+    poll_run(cfg, run, state, [every_500, every_1000, inherits], render)
+    assert len(render.calls) == 1
+    assert [len(s.deliveries) for s in (every_500, every_1000, inherits)] == [1, 0, 1]
+    add_checkpoints(run, 1000)
+    poll_run(cfg, run, state, [every_500, every_1000, inherits], render)
+    assert len(render.calls) == 2  # one render serves all three
+    assert [len(s.deliveries) for s in (every_500, every_1000, inherits)] == [2, 1, 2]
+
+
+def test_nothing_is_rendered_while_no_sink_is_due(cfg, run):
+    add_checkpoints(run, 100, 200)
+    render = FakeRender()
+    poll_run(cfg, run, {}, [FakeSink(trigger=Trigger(every=1000))], render)
+    assert render.calls == []  # watch.every (100) does not render for a sink that set its own
+
+
+def test_without_sinks_watch_every_still_renders_and_stores(cfg, run):
+    add_checkpoints(run, 100)
+    poll_run(cfg, run, {}, [], FakeRender())
+    assert stored_video(cfg, 100).exists()
+
+
+def write_agent(run, text):
+    (run.run_dir / "params").mkdir()
+    (run.run_dir / "params/agent.yaml").write_text(text)
+
+
+def test_count_and_last_use_the_run_span(cfg, run):
+    write_agent(run, "max_iterations: 1000\nresume: false\n")  # targets 199, ..., 999
+    add_checkpoints(run, 150)
+    count, last, render, state = (
+        FakeSink(trigger=Trigger(count=5)),
+        FakeSink(trigger=Trigger(last=True)),
+        FakeRender(),
+        {run.run_dir: 0},
+    )
+    poll_run(cfg, run, state, [count, last], render)
+    assert render.calls == []
+    add_checkpoints(run, 200)
+    poll_run(cfg, run, state, [count, last], render)
+    assert (len(count.deliveries), len(last.deliveries)) == (1, 0)
+    add_checkpoints(run, 999)
+    poll_run(cfg, run, state, [count, last], render)
+    assert (len(count.deliveries), len(last.deliveries)) == (2, 1)
+
+
+def test_unknown_span_is_warned_once_and_every_still_works(cfg, run, caplog):
+    add_checkpoints(run, 100)  # no params/agent.yaml
+    last, inherits, state = FakeSink(trigger=Trigger(last=True)), FakeSink(), {}
+    with caplog.at_level(logging.WARNING):
+        poll_run(cfg, run, state, [last, inherits], FakeRender())
+        add_checkpoints(run, 200)
+        poll_run(cfg, run, state, [last, inherits], FakeRender())
+    assert (len(last.deliveries), len(inherits.deliveries)) == (0, 2)
+    assert caplog.text.count("cannot tell where") == 1
+
+
+def test_a_failing_sink_is_named_in_the_warning(cfg, run, caplog):
+    add_checkpoints(run, 100)
+    with caplog.at_level(logging.WARNING):
+        poll_run(cfg, run, {}, [FakeSink(raises=SinkError("boom"), name="telegram")], FakeRender())
+    assert "iteration 100 to telegram failed: boom" in caplog.text
 
 
 def test_state_is_per_run(cfg, run, tmp_path):
@@ -292,9 +369,16 @@ def test_start_builds_a_telegram_sink_that_posts_with_the_token(wcfg, run, tmp_p
     session = start(telegram_cfg(wcfg), {"TELEGRAM_BOT_TOKEN": TOKEN}, no_processes(tmp_path), post)
     video = tmp_path / "video.mp4"
     video.write_bytes(b"video")
-    assert len(session.sinks) == 1
-    session.sinks[0](Delivery(video, "Task-X", run.run_dir, 100))
+    assert len(session.sinks) == 1 and session.sinks[0].name == "telegram"
+    session.sinks[0].send(Delivery(video, "Task-X", run.run_dir, 100))
     assert urls == [f"https://api.telegram.org/bot{TOKEN}/sendVideo"]
+
+
+def test_start_gives_the_telegram_sink_its_trigger(wcfg, run, tmp_path):
+    trigger = Trigger(count=5)
+    cfg = telegram_cfg(wcfg, trigger=trigger)
+    session = start(cfg, {"TELEGRAM_BOT_TOKEN": TOKEN}, no_processes(tmp_path))
+    assert session.sinks[0].trigger == trigger
 
 
 def test_session_repr_never_contains_the_token(wcfg, run, tmp_path):

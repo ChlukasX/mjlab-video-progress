@@ -23,6 +23,11 @@ Contract:
   and ``token_env`` (non-empty string, default ``TELEGRAM_BOT_TOKEN``). Both token keys may be
   set; the sink uses ``token_file`` if set, else the environment variable. Loading never reads
   the token file or the environment. Any other sink table is rejected until that sink exists.
+- Every sink table also takes a trigger, stored as ``<sink>.trigger``: ``every`` (positive int),
+  ``count`` (positive int) and ``last`` (bool, default false). ``every`` and ``count`` together
+  raise ``ConfigError``; ``last = true`` may stand alone or join either. None of them set (or
+  only ``last = false``) gives ``trigger = None``: the sink follows ``watch.every``. What a
+  trigger means is ``scan.is_due``'s contract.
 
 Tables: ``[watch]``, ``[render]``, ``[output]`` and ``[sinks]``. Any other key is rejected.
 """
@@ -61,10 +66,18 @@ class OutputConfig:
 
 
 @dataclass(frozen=True)
+class Trigger:
+    every: int | None = None
+    count: int | None = None
+    last: bool = False
+
+
+@dataclass(frozen=True)
 class TelegramConfig:
     chat_id: int | str
     token_file: Path | None = None
     token_env: str = "TELEGRAM_BOT_TOKEN"
+    trigger: Trigger | None = None  # None: watch.every
 
 
 @dataclass(frozen=True)
@@ -101,6 +114,12 @@ def _path(value, key, base):
     except RuntimeError as e:  # ~user of an unknown user, or no home directory
         raise ConfigError(f"{key}: cannot expand ~ in {value!r}") from e
     return base / path  # joining an absolute path keeps it unchanged
+
+
+def _bool(value, key, base):
+    if type(value) is not bool:
+        raise ConfigError(f"{key}: must be true or false, got {value!r}")
+    return value
 
 
 def _strs(value, key, base):
@@ -145,6 +164,10 @@ _SPEC = {
         "token_env": (_str, "TELEGRAM_BOT_TOKEN"),
     },
 }
+_TRIGGER = {"every": (_int, None), "count": (_int, None), "last": (_bool, False)}
+for _name in _SPEC:
+    if _name.startswith("sinks."):
+        _SPEC[_name].update(_TRIGGER)
 
 
 def _table(data: dict, name: str, base: Path) -> dict:
@@ -174,7 +197,17 @@ def _sinks(raw, base: Path) -> SinksConfig:
             raise ConfigError(f"unknown key sinks.{key}")
     if "telegram" not in raw:
         return SinksConfig()
-    return SinksConfig(telegram=TelegramConfig(**_table(raw, "sinks.telegram", base)))
+    return SinksConfig(telegram=TelegramConfig(**_with_trigger(raw, "sinks.telegram", base)))
+
+
+def _with_trigger(raw: dict, name: str, base: Path) -> dict:
+    values = _table(raw, name, base)
+    every, count, last = (values.pop(key) for key in _TRIGGER)
+    if every is not None and count is not None:
+        raise ConfigError(f"{name}: set every or count, not both")
+    if every is not None or count is not None or last:
+        values["trigger"] = Trigger(every, count, last)
+    return values
 
 
 def load_config(path: Path) -> Config:

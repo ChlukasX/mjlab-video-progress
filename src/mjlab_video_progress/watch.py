@@ -13,7 +13,8 @@ Contract:
   holds one, it releases the ones it took and raises ``WatcherConflict`` naming the run and the
   holder's pid from ``watchers.find_watchers``) and seeds ``state[run_dir]`` with
   ``last_stored_iteration(cfg.output.dir, run_dir)`` (``None`` when nothing is stored). It builds
-  the sinks list: one callable for Telegram when configured (using ``post``), none otherwise.
+  the sinks list: one ``Sink("telegram", ...)`` with ``cfg.sinks.telegram.trigger`` when
+  configured (using ``post``), none otherwise.
   ``Session.locks`` maps each run dir to its open lock file, held while the run is watched.
   The Telegram sink is a closure, not a ``functools.partial``, so ``repr(session)`` never contains
   the token.
@@ -34,8 +35,13 @@ Contract:
 
 - ``poll_run(cfg, run, state, sinks, render=render_checkpoint)`` does one pass for one run.
   ``state`` maps ``run.run_dir`` to the last iteration handled (a missing key means none yet) and
-  is updated in place. It scans the run dir, asks ``next_due`` (``cfg.watch.every``) and returns
-  when nothing is due. Otherwise, for the one checkpoint it picked (the newest due):
+  is updated in place. It scans the run dir and takes the newest checkpoint. The due sinks are
+  those whose trigger (``None``: ``Trigger(every=cfg.watch.every)``) ``scan.is_due`` accepts for
+  it; without sinks, ``Trigger(every=cfg.watch.every)`` alone decides whether to render and
+  store. The run's ``run_span`` is read only when a trigger uses ``count`` or ``last``, once per
+  run dir for the life of the process (``agent.yaml`` is written before the first checkpoint);
+  a failure is logged once as a warning and those targets are skipped (``span=None``). Nothing
+  due: it returns. Otherwise, for that newest checkpoint:
   0. the GPU gate: ``gpu.free_mib(cfg.render.extra_args)`` (looked up on this module at call
      time, so tests can replace ``watch.free_mib``). Below ``cfg.render.min_free_gpu_mib`` it
      logs and returns without touching ``state``, so the next pass tries again (the checkpoint
@@ -50,17 +56,19 @@ Contract:
      a failure. One work dir per run, so watchers sharing an output dir never touch each other's;
      two watchers on the same run still would;
   3. it stores the video with ``store_video(video, cfg.output.dir, run.run_dir, iteration)``;
-  4. it calls each sink with ``Delivery(stored video, run.task, run.run_dir, iteration)``.
+  4. it calls ``send`` of each due sink (only those) with ``Delivery(stored video, run.task,
+     run.run_dir, iteration)``. One render serves every due sink.
   A ``RenderError`` or ``OSError`` from steps 2-3 is logged as a warning (run, iteration, the
   error) and the pass ends: nothing is delivered. A ``SinkError`` or ``OSError`` from one sink is
   logged and the other sinks still run; the stored video stays. Any other exception (a bug) and
   an ``OSError`` from scanning (the run dir vanished) propagate; the loop that calls this decides.
-- A sink is a callable taking a ``Delivery``. Logging is stdlib ``logging``.
+- Logging is stdlib ``logging``.
 - Read-only on the run dir; writes only under ``cfg.output.dir`` (hard rule 1).
 """
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import shutil
@@ -70,7 +78,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
 
-from mjlab_video_progress.config import Config, RenderConfig
+from mjlab_video_progress.config import Config, RenderConfig, Trigger
 from mjlab_video_progress.discovery import Run, discover_runs
 from mjlab_video_progress.exceptions import (
     DiscoveryError,
@@ -81,8 +89,8 @@ from mjlab_video_progress.exceptions import (
 )
 from mjlab_video_progress.gpu import free_mib
 from mjlab_video_progress.render import render_checkpoint
-from mjlab_video_progress.scan import Checkpoint, next_due, scan_checkpoints
-from mjlab_video_progress.sinks import Delivery
+from mjlab_video_progress.scan import Checkpoint, is_due, run_span, scan_checkpoints
+from mjlab_video_progress.sinks import Delivery, Sink
 from mjlab_video_progress.store import last_stored_iteration, run_output_dir, store_video
 from mjlab_video_progress.telegram import Post, deliver_telegram, read_token, urlopen_post
 from mjlab_video_progress.watchers import LOCK_NAME, find_watchers, lock_run
@@ -95,7 +103,15 @@ def run_name(run: Run) -> str:
 
 
 Render = Callable[[RenderConfig, str, Checkpoint, Path], Path]
-Sink = Callable[[Delivery], None]
+
+
+@functools.cache  # ponytail: never invalidated, failures too; agent.yaml is written once
+def _span(run_dir: Path) -> tuple[int, int] | None:
+    try:
+        return run_span(run_dir)
+    except (OSError, ValueError) as e:
+        log.warning("cannot tell where %s ends, skipping its count/last targets: %s", run_dir, e)
+        return None
 
 
 def poll_run(
@@ -105,9 +121,17 @@ def poll_run(
     sinks: Sequence[Sink],
     render: Render = render_checkpoint,
 ) -> None:
-    due = next_due(scan_checkpoints(run.run_dir), state.get(run.run_dir), cfg.watch.every)
-    if due is None:
+    checkpoints = scan_checkpoints(run.run_dir)
+    if not checkpoints:
         return
+    due, last = checkpoints[-1], state.get(run.run_dir)
+    default = Trigger(every=cfg.watch.every)
+    triggers = [sink.trigger or default for sink in sinks] or [default]  # no sink: store only
+    span = _span(run.run_dir) if any(t.count or t.last for t in triggers) else None
+    hits = [is_due(t, last, due.iteration, span) for t in triggers]
+    if not any(hits):
+        return
+    due_sinks = [sink for sink, hit in zip(sinks, hits, strict=False) if hit]
     name = run_name(run)
     try:
         free = free_mib(cfg.render.extra_args)
@@ -136,11 +160,13 @@ def poll_run(
     log.info("stored %s iteration %d at %s", name, due.iteration, stored)
     delivery = Delivery(stored, run.task, run.run_dir, due.iteration)
     delivered = 0
-    for sink in sinks:
+    for sink in due_sinks:
         try:
-            sink(delivery)
-        except (SinkError, OSError) as e:  # never log the sink itself: its repr can hold a token
-            log.warning("delivery of %s iteration %d failed: %s", name, due.iteration, e)
+            sink.send(delivery)
+        except (SinkError, OSError) as e:
+            log.warning(
+                "delivery of %s iteration %d to %s failed: %s", name, due.iteration, sink.name, e
+            )
         else:
             delivered += 1
     if delivered:
@@ -149,7 +175,7 @@ def poll_run(
             name,
             due.iteration,
             delivered,
-            len(sinks),
+            len(due_sinks),
         )
 
 
@@ -181,7 +207,7 @@ def start(
         def send(delivery: Delivery) -> None:  # a closure, not a partial: its repr hides the token
             deliver_telegram(telegram, token, delivery, post)
 
-        sinks.append(send)
+        sinks.append(Sink("telegram", send, telegram.trigger))
 
     def discover() -> list[Run]:
         return discover_runs(cfg.watch.log_root, cfg.watch.task, proc_root)

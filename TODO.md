@@ -21,6 +21,7 @@
 - [x] `test` command: send a test message to every configured sink (token, chat id, network).
 - [x] `watch -d` (detached), `ps` and `stop`; one watcher per run (lock).
 - [x] Pick up each new `train` process as it appears, instead of discovering runs once at start.
+- [x] Per-sink triggers: `every`, `count` (N times per run), `last` (final checkpoint).
 - [ ] Discovery ignores `watch.log_root` when a `train` process is running: a config whose
   training ended picks up another run. Filter processes by `log_root` when it is set.
 

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from helpers import snapshot
 
-from mjlab_video_progress.config import ConfigError, load_config
+from mjlab_video_progress.config import ConfigError, Trigger, load_config
 
 MINIMAL = """\
 [watch]
@@ -303,6 +303,45 @@ def test_telegram_token_file_paths(tmp_path, monkeypatch):
 def test_telegram_token_file_wrong_type_names_key(tmp_path, bad):
     with pytest.raises(ConfigError, match=r"sinks\.telegram\.token_file"):
         load_telegram(tmp_path, TELEGRAM + f"token_file = {bad}\n")
+
+
+def test_sink_without_trigger_follows_watch_every(tmp_path):
+    assert load_telegram(tmp_path, TELEGRAM).trigger is None
+    assert load_telegram(tmp_path, TELEGRAM + "last = false\n").trigger is None
+
+
+@pytest.mark.parametrize(
+    ("text", "trigger"),
+    [
+        ("every = 1000\n", Trigger(every=1000)),
+        ("count = 5\n", Trigger(count=5)),
+        ("last = true\n", Trigger(last=True)),
+        ("every = 1000\nlast = true\n", Trigger(every=1000, last=True)),
+        ("count = 5\nlast = true\n", Trigger(count=5, last=True)),
+    ],
+)
+def test_sink_trigger_is_loaded(tmp_path, text, trigger):
+    assert load_telegram(tmp_path, TELEGRAM + text).trigger == trigger
+
+
+def test_sink_trigger_every_and_count_together_is_rejected(tmp_path):
+    with pytest.raises(ConfigError, match=r"sinks\.telegram: set every or count, not both"):
+        load_telegram(tmp_path, TELEGRAM + "every = 1000\ncount = 5\n")
+
+
+@pytest.mark.parametrize(
+    ("text", "key"),
+    [
+        ("every = 0\n", "every"),
+        ("count = -1\n", "count"),
+        ("count = true\n", "count"),
+        ('last = "yes"\n', "last"),
+        ("last = 1\n", "last"),
+    ],
+)
+def test_sink_trigger_wrong_values_name_key(tmp_path, text, key):
+    with pytest.raises(ConfigError, match=rf"sinks\.telegram\.{key}"):
+        load_telegram(tmp_path, TELEGRAM + text)
 
 
 def test_telegram_accepts_both_token_sources(tmp_path):

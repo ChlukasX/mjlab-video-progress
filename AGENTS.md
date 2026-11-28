@@ -5,7 +5,7 @@ Guidance for AI coding agents working in this repo. Humans: see `README.md`.
 ## What this is
 
 `mjlab-video-progress` is a `watch` loop that renders new local
-[mjlab](https://github.com/mujocolab/mjlab) checkpoints (every X iterations) via the configured
+[mjlab](https://github.com/mujocolab/mjlab) checkpoints (on each sink's trigger: every N iterations, N times per run, or the final one) via the configured
 `play` command into a **bundle** (v1: just `video.mp4`; `strip.png`, `eval.json` and
 `manifest.json` are deferred to a later version) and delivers it to **sinks** (`local`, `docs`,
 `telegram`; others are deferred). The sinks deliver the video only. It must never interrupt the
@@ -49,6 +49,9 @@ Needs `ffmpeg` and `ffprobe` on `PATH`. Python `>=3.11` (`tomllib` from the stan
   optional (`Config.sinks.telegram` is `None` without it): `chat_id` (int, may be negative, or a
   non-empty string), `token_file` (path) and `token_env` (default `TELEGRAM_BOT_TOKEN`); loading
   never reads the token file or the environment. Other sink tables are rejected until built.
+  Each sink table also takes a trigger (`every`, `count`, `last`), stored as a `Trigger` in its
+  `trigger` field: `every` and `count` exclude each other, `last = true` stands alone or joins
+  either; none set gives `None`, meaning `watch.every`.
 - `discovery.py`: `parse_train_argv(argv)` turns a process argument list into
   `TrainCommand(task, log_root)`, or `None` if it is not a `python .../train <task>` command.
   Pure function, no filesystem or process access.
@@ -77,12 +80,17 @@ Needs `ffmpeg` and `ffprobe` on `PATH`. Python `>=3.11` (`tomllib` from the stan
   file named exactly `model_<int>.pt` in the run dir, sorted by iteration. A file without a valid
   zip end record (mjlab's `torch.save` writes it last, in place) is still being written and is
   skipped. A missing run dir raises `FileNotFoundError`. Read-only.
-  `next_due(checkpoints, last_rendered, every)` is a pure function returning the newest
-  checkpoint with `iteration >= last_rendered + every`, or `None`. `last_rendered=None` counts as
-  0, so the first render waits for iteration `every`. Several due: only the newest. The threshold
-  is relative to `last_rendered`, so an `every` that is not a multiple of mjlab's `save_interval`
-  still fires. A failed render, retries and seeding `last_rendered` after a restart are not
-  handled here (left to `watch`).
+  `run_span(run_dir)` returns `(start, end)` from `params/agent.yaml` (read-only, regex on
+  top-level lines, no yaml parser): `end = start + max_iterations - 1`, `start` 0 or the `N` of
+  `load_checkpoint: model_N.pt` when `resume: true`. Checked on six real runs (fresh and
+  resumed): the final checkpoint was `model_<end>.pt` each time. `OSError` without the file,
+  `ValueError` without `max_iterations` or for a resume from a pattern.
+  `is_due(trigger, last_rendered, newest, span)` is pure: True when a target `t` of the trigger
+  has `last_rendered < t <= newest` (`None` = nothing yet). `every` N: the fixed grid N, 2N, ...;
+  `count` K: `start + k*(end-start)//K`, k = 1..K (the K-th is `end`); `last`: `end`. Without a
+  span, `count` and `last` have no targets. Because all due triggers want the newest checkpoint,
+  one render serves them all, and the one `last_rendered` per run is enough state: after a
+  render at `L`, every trigger's next target is above `L`.
 - `render.py`: `video_complete(path)` is True only for a whole mp4: the top-level boxes tile the
   file exactly and a `moov` and an `mdat` box are present (both `moov` last and `+faststart`
   layouts). A missing file, a directory, a cut or still-being-written file is False. It reads
@@ -114,8 +122,9 @@ Needs `ffmpeg` and `ffprobe` on `PATH`. Python `>=3.11` (`tomllib` from the stan
   timeout), `None` when `nvidia-smi` is not on `PATH`, and raises `GpuError` on any failure.
   `run` and `which` are injected; `tests/conftest.py` replaces `watch.free_mib` for every test, so
   no test calls the real `nvidia-smi`.
-- `sinks.py`: `Delivery(video, task, run_dir, iteration)`, what every sink is handed. A sink
-  delivers the video only and raises `SinkError` when it cannot.
+- `sinks.py`: `Delivery(video, task, run_dir, iteration)`, what every sink is handed, and
+  `Sink(name, send, trigger=None)` (`send` hidden from the repr; `trigger=None` follows
+  `watch.every`). A sink delivers the video only and raises `SinkError` when it cannot.
 - `telegram.py`: the Telegram sink. `read_token(cfg, environ=None)` returns the bot token from
   `token_file` if set (a regular file, not readable by group or others, non-empty; otherwise
   `ConfigError` with a `chmod 600` hint), else from the environment variable `token_env`; it
@@ -162,16 +171,19 @@ Needs `ffmpeg` and `ffprobe` on `PATH`. Python `>=3.11` (`tomllib` from the stan
   run's pass is logged with its traceback and the loop goes on; `KeyboardInterrupt` and
   `SystemExit` end it.
   `poll_run(cfg, run, state, sinks, render=render_checkpoint)` is one pass for one run. `state`
-  maps `run_dir` to the last iteration handled and is updated in place. When `next_due` picks a
-  checkpoint it first asks the GPU gate (`free_mib`, looked up on the module at call time): below
+  maps `run_dir` to the last iteration handled and is updated in place. It takes the newest
+  checkpoint and the sinks whose trigger `is_due` (a `None` trigger is `watch.every`; with no
+  sink, `watch.every` alone decides whether to render and store). `run_span` is read only when a
+  trigger has `count` or `last`, cached per run dir for the process (`functools.cache`, failures
+  too: logged once, those targets skipped). With a sink due it first asks the GPU gate (`free_mib`, looked up on the module at call time): below
   `render.min_free_gpu_mib` (default 2048) it logs `deferring ...` and returns without touching
   `state`, so the next pass tries again; `None` means no gate; a `GpuError` is logged and the
   render goes ahead (fail open). Past the gate it records the iteration **first**, so a failure afterwards never causes a retry; it
   removes the run's work dir `<output.dir>/<experiment>/<run>/.work`, renders into it (left behind afterwards, for `play.log`), stores
-  the video and calls each sink with a `Delivery` for the stored video. A `RenderError` or
+  the video and calls `send` of each due sink (only those) with a `Delivery` for it. A `RenderError` or
   `OSError` from the render or the store, and a `SinkError` or `OSError` from a sink, are logged as
   warnings (the other sinks still run); anything else, and a vanished run dir, propagates to
-  `watch`. It never logs a sink (its repr can hold the token). `run_name(run)` is
+  `watch`. Failures name the sink (`sink.name`). `run_name(run)` is
   `<experiment>/<run>`, used in log lines.
 - `cli.py`: `main(argv)` is the `mjlab-video-progress` console script (`[project.scripts]`), five
   subcommands. `ps` prints `PID UPTIME CONFIG RUNS LOG` per watcher (`find_watchers`), or
@@ -285,7 +297,18 @@ Watch, by design:
   anything: the memory can be taken between the check and the render (another user's job, or
   another watcher, which checks the same GPU independently).
 - While deferred, the `deferring ...` line is logged at INFO every pass. A deferred checkpoint is
-  replaced by a newer one once that is due (`next_due` picks the newest).
+  replaced by a newer one once that is due (the newest checkpoint is always the one rendered).
+- Triggers are fixed grids, not relative to the last render: `every = 500` gives 500, 1000, ...
+  whatever was rendered before. A target between checkpoints is met by the next one (up to
+  `save_interval - 1` late), and several targets passed at once give one render.
+- `count` and `last` need `run_span`. A training killed early never reaches `end`: `last` never
+  fires and `count` loses its last target (deliberately not handled; the upgrade is to render the
+  newest checkpoint for `last` sinks when the run is dropped). A resume from a checkpoint pattern
+  (`load_checkpoint: model_.*.pt`) or a missing `agent.yaml` gives no span: a warning once, and
+  those sinks get nothing from that run (their `every`, if set, still works). The span is cached
+  for the life of the watcher, failures included.
+- A sink with its own trigger is not served by `watch.every`; `watch.every` only matters for
+  sinks without one, and for storing when there is no sink at all.
 - A failing `nvidia-smi` (driver mismatch, timeout) is logged as a warning every pass and the
   render runs anyway, as without the gate.
 - The `--device` index is passed to `nvidia-smi --id` as is. `CUDA_VISIBLE_DEVICES` or
@@ -340,15 +363,16 @@ format), and four real `sendVideo` deliveries on 2026-11-12:
 
 Implemented: the config loader (`config.py`); the train-command parser, the `/proc` process
 listing, the run-dir lookup, the directory fallback and the glue choosing between them
-(`discover_runs`, all in `discovery.py`); the checkpoint scan and the "due" choice (`scan.py`);
+(`discover_runs`, all in `discovery.py`); the checkpoint scan, the run span and the per-sink
+triggers (`scan.py`);
 the mp4 completeness check and running `play` (`render.py`); the video store (`store.py`); the
 Telegram sink (`telegram.py`, `sinks.py`); and the startup and polling loop (`start`, `watch` and
 `poll_run` in `watch.py`); the GPU gate (`gpu.py`, used by `poll_run`); the run lock, `watch -d`,
-`ps` and `stop` (`watchers.py`, `cli.py`). Unit tests (`tests/test_config.py` 65,
+`ps` and `stop` (`watchers.py`, `cli.py`). Unit tests (`tests/test_config.py` 77,
 `tests/test_discovery.py` 58,
-`tests/test_scan.py` 20, `tests/test_render.py` 30, `tests/test_store.py` 9,
-`tests/test_telegram.py` 45, `tests/test_watch.py` 43, `tests/test_cli.py` 34,
-`tests/test_gpu.py` 15, `tests/test_watchers.py` 6; 325 passing on
+`tests/test_scan.py` 42, `tests/test_render.py` 30, `tests/test_store.py` 9,
+`tests/test_telegram.py` 45, `tests/test_watch.py` 50, `tests/test_cli.py` 34,
+`tests/test_gpu.py` 15, `tests/test_watchers.py` 6; 366 passing on
 Linux, none skipped, plus ruff clean). The two real-`/proc` tests (process listing smoke test,
 run-dir lookup via the real `cwd` link) skip on macOS and pass on Linux. The CLI tests patch out
 `start` and `watch`, plus two run the real CLI in a subprocess against a fake `play` and send it
@@ -357,7 +381,7 @@ that a second `watch -d` on the run is refused naming the pid, and stops it with
 and its child gone). `ps`, `stop 1` and a `watch -d` config error ran once on the real machine
 (2026-11-12); a real watcher has not yet been started with `-d` against a live training. `chat-id`'s `get_chats` (`getUpdates`) listed one real private chat on
 2026-11-12; its other update kinds and error paths only ran against a fake transport. The `test` command's `send_text` (`sendMessage`) sent one real message on
-2026-11-12 (`telegram: ok`); its error paths only ran against a fake transport. The `docs` sink is not implemented yet. `free_mib` ran once against the real `nvidia-smi` on
+2026-11-12 (`telegram: ok`); its error paths only ran against a fake transport. The `docs` sink is not implemented yet. `run_span` ran on the real run dirs (2026-11-24) and matched the final checkpoint of all six finished runs; per-sink triggers have only run in unit tests. `free_mib` ran once against the real `nvidia-smi` on
 2026-11-12 (one RTX 4090: the free MiB for no `--device` and `cuda:0`, and `GpuError` for
 `cuda:5`); the gate itself has not run inside a live `watch`, and no render has been deferred
 for real.

@@ -1,4 +1,4 @@
-"""Scan: list the finished checkpoints in a run dir and pick the one due for rendering.
+"""Scan: list the finished checkpoints in a run dir and decide when a sink wants a video.
 
 Contract:
 
@@ -12,14 +12,21 @@ Contract:
 - A missing or unreadable ``run_dir`` raises ``OSError`` (``FileNotFoundError`` if missing).
 - Read-only on the run dir (hard rule 1): lists the directory and reads the tail of each
   matching file; never writes or changes mtimes.
-- ``next_due(checkpoints, last_rendered, every)`` is pure. It returns the newest checkpoint
-  (by iteration, whatever the input order) with ``iteration >= last_rendered + every``, or
-  ``None``. ``last_rendered=None`` (nothing rendered yet) counts as 0, so the first render waits
-  for a checkpoint at iteration ``every`` or later. Several due: only the newest is returned, the
-  rest are skipped. The threshold is relative to ``last_rendered``, not a multiple of ``every``,
-  so an ``every`` that is not a multiple of mjlab's ``save_interval`` still fires (the effective
-  interval is ``every`` rounded up to a multiple of ``save_interval``). ``every`` is not
-  validated; config guarantees a positive int.
+- ``run_span(run_dir)`` returns ``(start, end)``, the first and the final iteration of the run,
+  from ``<run_dir>/params/agent.yaml`` (read-only): ``end = start + max_iterations - 1``, with
+  ``start`` 0, or the ``N`` of ``load_checkpoint: model_N.pt`` when ``resume: true``. Checked
+  against real fresh and resumed runs: their final checkpoint is ``model_<end>.pt``. Only
+  top-level unquoted scalars are read (no yaml parser). A missing file raises ``OSError``; no
+  ``max_iterations``, or a resume from a checkpoint pattern (``model_.*.pt``), raises
+  ``ValueError``.
+- ``is_due(trigger, last_rendered, newest, span)`` is pure: True when ``trigger`` has a target
+  iteration ``t`` with ``last_rendered < t <= newest`` (``last_rendered=None`` means nothing yet).
+  Targets: ``every`` N gives N, 2N, 3N, ... (a fixed grid, so the first render waits for
+  iteration N, and a resumed run with nothing rendered is due at once); ``count`` K gives
+  ``start + k * (end - start) // K`` for k = 1..K (the K-th is ``end``); ``last`` gives ``end``.
+  ``span`` is ``run_span``'s ``(start, end)``; ``None`` (unknown) means ``count`` and ``last``
+  have no targets. A target between two checkpoints is met by the first checkpoint after it.
+  Several targets passed at once still mean one render, of ``newest``.
 """
 
 from __future__ import annotations
@@ -28,6 +35,8 @@ import re
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+
+from mjlab_video_progress.config import Trigger
 
 _NAME = re.compile(r"model_([0-9]+)\.pt")
 
@@ -48,12 +57,38 @@ def scan_checkpoints(run_dir: Path) -> list[Checkpoint]:
     return sorted(found, key=lambda c: c.iteration)
 
 
-def next_due(
-    checkpoints: list[Checkpoint], last_rendered: int | None, every: int
-) -> Checkpoint | None:
-    threshold = (last_rendered or 0) + every
-    return max(
-        (c for c in checkpoints if c.iteration >= threshold),
-        key=lambda c: c.iteration,
-        default=None,
-    )
+_AGENT_KEY = re.compile(r"^(max_iterations|resume|load_checkpoint):[ \t]*(\S*)[ \t]*$", re.M)
+
+
+def run_span(run_dir: Path) -> tuple[int, int]:
+    path = Path(run_dir) / "params" / "agent.yaml"
+    # ponytail: top-level scalar lines only; a yaml parser once mjlab writes these differently
+    keys = dict(_AGENT_KEY.findall(path.read_text()))
+    total = keys.get("max_iterations", "")
+    if not total.isdigit():
+        raise ValueError(f"no max_iterations in {path}")
+    start = 0
+    if keys.get("resume") == "true":
+        m = _NAME.fullmatch(keys.get("load_checkpoint", ""))
+        if m is None:
+            raise ValueError(
+                f"{path} resumes from {keys.get('load_checkpoint')!r}, not one model_<N>.pt"
+            )
+        start = int(m[1])
+    return start, start + int(total) - 1
+
+
+def is_due(
+    trigger: Trigger, last_rendered: int | None, newest: int, span: tuple[int, int] | None
+) -> bool:
+    low = -1 if last_rendered is None else last_rendered
+    every = trigger.every
+    if every is not None and newest // every > max(low, 0) // every:
+        return True
+    if span is None:
+        return False
+    start, end = span
+    targets = [end] if trigger.last else []
+    if trigger.count is not None:
+        targets += [start + k * (end - start) // trigger.count for k in range(1, trigger.count + 1)]
+    return any(low < t <= newest for t in targets)

@@ -40,7 +40,7 @@ running after the video; the tool stops it for you). If this fails, the tool fai
 
 ```toml
 [watch]
-every = 500                  # render every 500 iterations
+every = 500                  # render every 500 iterations (each sink can set its own)
 
 [render]
 command = ["uv", "run", "--frozen", "--no-sync", "play"]   # --frozen --no-sync: leave the training's env alone
@@ -93,6 +93,21 @@ Relative paths are relative to the config file. Optional keys:
 For a group use its (negative) id; for a channel make the bot an admin and use
 `chat_id = "@channelname"`. Instead of `token_file` you can set `TELEGRAM_BOT_TOKEN` (or the
 variable named in `token_env`); `play` never sees it. Videos over 50 MB are not sent.
+
+### When each sink gets a video
+
+A sink table may set its own trigger; without one it follows `watch.every`. One render serves
+every sink due at that checkpoint.
+
+```toml
+[sinks.telegram]
+every = 500        # iterations 500, 1000, 1500, ...
+# count = 5        # 5 videos spread over the run, the last one at the final checkpoint
+# last = true      # the final checkpoint only; or add it to every / count
+```
+
+`count` and `last` read the run length from the run's `params/agent.yaml`. A training stopped
+early never reaches its final checkpoint, so `last` does not fire for it.
 
 ### 5. Run
 
