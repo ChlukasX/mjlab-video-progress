@@ -22,7 +22,14 @@ Contract:
   ``token_file`` (optional path, ``~`` expanded, relative paths resolved against the config file)
   and ``token_env`` (non-empty string, default ``TELEGRAM_BOT_TOKEN``). Both token keys may be
   set; the sink uses ``token_file`` if set, else the environment variable. Loading never reads
-  the token file or the environment. Any other sink table is rejected until that sink exists.
+  the token file or the environment.
+- ``[sinks.docs]`` is optional; without it ``Config.sinks.docs`` is ``None``. Its keys: ``path``
+  (required path template of the markdown log), ``section`` (optional heading template, must
+  start with 1 to 6 ``#`` and a space), ``index`` (optional path) and ``media_dir`` (optional
+  path template). ``path``, ``section`` and ``media_dir`` may use only the placeholders
+  ``{experiment}``, ``{run}`` and ``{run_name}`` (a literal brace is ``{{``); anything else
+  raises ``ConfigError``. What they mean is ``docs``'s contract.
+  Any other sink table is rejected until that sink exists.
 - Every sink table also takes a trigger, stored as ``<sink>.trigger``: ``every`` (positive int),
   ``count`` (positive int) and ``last`` (bool, default false). ``every`` and ``count`` together
   raise ``ConfigError``; ``last = true`` may stand alone or join either. None of them set (or
@@ -34,6 +41,7 @@ Tables: ``[watch]``, ``[render]``, ``[output]`` and ``[sinks]``. Any other key i
 
 from __future__ import annotations
 
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -81,8 +89,18 @@ class TelegramConfig:
 
 
 @dataclass(frozen=True)
+class DocsConfig:
+    path: Path
+    section: str | None = None
+    index: Path | None = None
+    media_dir: Path | None = None
+    trigger: Trigger | None = None  # None: watch.every
+
+
+@dataclass(frozen=True)
 class SinksConfig:
     telegram: TelegramConfig | None = None
+    docs: DocsConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -140,6 +158,29 @@ def _command(value, key, base):
     return tuple(value)
 
 
+_PLACEHOLDERS = {"experiment": "e", "run": "r", "run_name": "n"}
+
+
+def _template(value, key):
+    try:
+        value.format(**_PLACEHOLDERS)
+    except (KeyError, IndexError, ValueError) as e:
+        names = ", ".join(f"{{{n}}}" for n in _PLACEHOLDERS)
+        raise ConfigError(f"{key}: bad placeholder ({e}); use {names}, {{{{ for a brace") from e
+    return value
+
+
+def _path_template(value, key, base):
+    _template(_str(value, key, base), key)
+    return _path(value, key, base)
+
+
+def _section(value, key, base):
+    if not re.match(r"#{1,6}[ \t]", _str(value, key, base)):
+        raise ConfigError(f"{key}: must be a markdown heading such as '## {{run_name}}'")
+    return _template(value, key)
+
+
 # Schema: table -> key -> (validator, default or _REQUIRED).
 _SPEC = {
     "watch": {
@@ -162,6 +203,12 @@ _SPEC = {
         "chat_id": (_chat_id, _REQUIRED),
         "token_file": (_path, None),
         "token_env": (_str, "TELEGRAM_BOT_TOKEN"),
+    },
+    "sinks.docs": {
+        "path": (_path_template, _REQUIRED),
+        "section": (_section, None),
+        "index": (_path, None),
+        "media_dir": (_path_template, None),
     },
 }
 _TRIGGER = {"every": (_int, None), "count": (_int, None), "last": (_bool, False)}
@@ -193,11 +240,14 @@ def _sinks(raw, base: Path) -> SinksConfig:
     if not isinstance(raw, dict):
         raise ConfigError("sinks: must be a table")
     for key in raw:
-        if key != "telegram":
+        if key not in ("telegram", "docs"):
             raise ConfigError(f"unknown key sinks.{key}")
-    if "telegram" not in raw:
-        return SinksConfig()
-    return SinksConfig(telegram=TelegramConfig(**_with_trigger(raw, "sinks.telegram", base)))
+    telegram = docs = None
+    if "telegram" in raw:
+        telegram = TelegramConfig(**_with_trigger(raw, "sinks.telegram", base))
+    if "docs" in raw:
+        docs = DocsConfig(**_with_trigger(raw, "sinks.docs", base))
+    return SinksConfig(telegram=telegram, docs=docs)
 
 
 def _with_trigger(raw: dict, name: str, base: Path) -> dict:

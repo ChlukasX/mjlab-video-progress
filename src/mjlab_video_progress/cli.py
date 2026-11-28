@@ -27,8 +27,10 @@ Contract:
   Returns 0 only if all stopped.
 - ``test``: loads the config and sends ``TEST_MESSAGE`` through every configured sink
   (``telegram.send_text``, looked up when called), printing ``<sink>: ok`` or
-  ``<sink>: <error>`` per sink to stdout. Returns 0 if every sink worked, 1 if one failed (a
-  ``ConfigError`` such as a missing token, or a ``SinkError``) or no sink is configured. It does
+  ``<sink>: <error>`` per sink to stdout. The docs sink is not tested (a test entry would land
+  in a real run log); it prints ``docs: not tested ...``. Returns 0 if every tested sink worked,
+  1 if one failed (a ``ConfigError`` such as a missing token, or a ``SinkError``) or no sink is
+  configured. It does
   no discovery and no render, and leaves the environment alone.
 - ``chat-id``: reads the bot token with ``telegram.read_token`` (from ``--token-file``, with its
   permission checks, else from ``TELEGRAM_BOT_TOKEN``), calls ``telegram.get_chats`` (looked up
@@ -115,17 +117,22 @@ def _chat_id(token_file: Path | None) -> int:
 
 def _test(cfg: Config) -> int:
     telegram = cfg.sinks.telegram
-    if telegram is None:
+    if telegram is None and cfg.sinks.docs is None:
         print("error: no sink configured", file=sys.stderr)
         return 1
-    try:
-        token = telegram_module.read_token(telegram)
-        telegram_module.send_text(telegram, token, TEST_MESSAGE)
-    except (ConfigError, SinkError) as e:
-        print(f"telegram: {e}")
-        return 1
-    print("telegram: ok")
-    return 0
+    failed = False
+    if telegram is not None:
+        try:
+            token = telegram_module.read_token(telegram)
+            telegram_module.send_text(telegram, token, TEST_MESSAGE)
+        except (ConfigError, SinkError) as e:
+            print(f"telegram: {e}")
+            failed = True
+        else:
+            print("telegram: ok")
+    if cfg.sinks.docs is not None:  # writing a test entry would land in a real run log
+        print("docs: not tested (it writes an entry only for a rendered video)")
+    return 1 if failed else 0
 
 
 def _ps() -> int:

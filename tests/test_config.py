@@ -360,13 +360,69 @@ def test_loading_does_not_read_the_token_file_or_the_environment(tmp_path, monke
     ("text", "key"),
     [
         (TELEGRAM + "bogus = 1\n", r"sinks\.telegram\.bogus"),
-        ("\n[sinks.docs]\nx = 1\n", r"sinks\.docs"),  # added together with that sink
+        ('\n[sinks.docs]\npath = "l.md"\nx = 1\n', r"sinks\.docs\.x"),
         ('\n[sinks.local]\ndest = "d"\n', r"sinks\.local"),
     ],
 )
 def test_unknown_sink_keys_name_full_path(tmp_path, text, key):
     with pytest.raises(ConfigError, match=key):
         load_telegram(tmp_path, text)
+
+
+# --- [sinks.docs] -------------------------------------------------------------------------------
+
+
+def load_docs(tmp_path, text):
+    return load_config(write(tmp_path, MINIMAL + "\n[sinks.docs]\n" + text)).sinks.docs
+
+
+def test_no_docs_table_means_no_docs_sink(tmp_path):
+    assert load_config(write(tmp_path)).sinks.docs is None
+
+
+def test_docs_keys_load_with_paths_resolved(tmp_path):
+    text = 'path = "docs/{experiment}/{experiment}_log.md"\nsection = "## `{run_name}`"\n'
+    more = 'index = "docs/README.md"\nmedia_dir = "docs/media/{experiment}"\ncount = 5\n'
+    docs = load_docs(tmp_path, text + more)
+    assert docs.path == tmp_path / "docs/{experiment}/{experiment}_log.md"
+    assert docs.section == "## `{run_name}`"
+    assert docs.index == tmp_path / "docs/README.md"
+    assert docs.media_dir == tmp_path / "docs/media/{experiment}"
+    assert docs.trigger == Trigger(count=5)
+
+
+def test_docs_defaults(tmp_path):
+    docs = load_docs(tmp_path, 'path = "~/log.md"\n')
+    assert docs.path == Path.home() / "log.md"
+    assert (docs.section, docs.index, docs.media_dir, docs.trigger) == (None,) * 4
+
+
+def test_docs_path_is_required(tmp_path):
+    with pytest.raises(ConfigError, match=r"missing required key sinks\.docs\.path"):
+        load_docs(tmp_path, "")
+
+
+@pytest.mark.parametrize(
+    ("text", "key"),
+    [
+        ('path = "{task}.md"\n', r"sinks\.docs\.path: bad placeholder"),
+        ('path = "{run.md"\n', r"sinks\.docs\.path: bad placeholder"),
+        ('path = "{}.md"\n', r"sinks\.docs\.path: bad placeholder"),
+        ('path = "l.md"\nsection = "## {foo}"\n', r"sinks\.docs\.section: bad placeholder"),
+        ('path = "l.md"\nsection = "{run}"\n', r"sinks\.docs\.section: must be a markdown"),
+        ('path = "l.md"\nsection = "####### x"\n', r"sinks\.docs\.section: must be a markdown"),
+        ('path = "l.md"\nsection = 3\n', r"sinks\.docs\.section: must be a non-empty"),
+        ('path = "l.md"\nindex = ""\n', r"sinks\.docs\.index: must be a non-empty"),
+        ('path = "l.md"\nmedia_dir = "{task}"\n', r"sinks\.docs\.media_dir: bad placeholder"),
+    ],
+)
+def test_docs_bad_values_name_the_key(tmp_path, text, key):
+    with pytest.raises(ConfigError, match=key):
+        load_docs(tmp_path, text)
+
+
+def test_docs_literal_brace_is_doubled(tmp_path):
+    assert load_docs(tmp_path, 'path = "{{x}}/{run}.md"\n').path == tmp_path / "{{x}}/{run}.md"
 
 
 def test_sinks_that_is_not_a_table_is_rejected(tmp_path):

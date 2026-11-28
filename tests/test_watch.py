@@ -12,6 +12,7 @@ from helpers import snapshot, zip_bytes
 from mjlab_video_progress import watch
 from mjlab_video_progress.config import (
     Config,
+    DocsConfig,
     OutputConfig,
     RenderConfig,
     SinksConfig,
@@ -335,6 +336,17 @@ def no_processes(tmp_path):
     proc_root = tmp_path / "proc"
     proc_root.mkdir()
     return proc_root
+
+
+def test_start_builds_a_docs_sink_with_its_trigger(wcfg, run, tmp_path, monkeypatch):
+    docs = DocsConfig(path=tmp_path / "log.md", trigger=Trigger(last=True))
+    got = []
+    monkeypatch.setattr(watch, "deliver_docs", lambda cfg, delivery: got.append((cfg, delivery)))
+    session = start(replace(wcfg, sinks=SinksConfig(docs=docs)), {}, no_processes(tmp_path))
+    [sink] = session.sinks
+    assert (sink.name, sink.trigger) == ("docs", Trigger(last=True))
+    sink.send("delivery")
+    assert got == [(docs, "delivery")]
 
 
 def test_start_discovers_the_run_and_has_no_sinks_without_config(wcfg, run, tmp_path):

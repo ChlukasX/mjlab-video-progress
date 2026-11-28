@@ -282,6 +282,14 @@ def test_test_reports_a_missing_token(telegram_config, monkeypatch, capsys):
     assert out.startswith("telegram: ") and "MY_BOT" in out
 
 
+def test_test_does_not_write_to_the_docs_log(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "cfg.toml"
+    path.write_text(CONFIG + '\n[sinks.docs]\npath = "log.md"\n')
+    assert cli.main(["test", "--config", str(path)]) == 0
+    assert capsys.readouterr().out.startswith("docs: not tested")
+    assert not (tmp_path / "log.md").exists()
+
+
 def test_test_without_a_sink_fails(config, capsys):
     assert cli.main(["test", "--config", str(config)]) == 1
     assert "no sink configured" in capsys.readouterr().err

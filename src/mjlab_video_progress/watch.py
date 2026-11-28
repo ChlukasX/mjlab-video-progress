@@ -13,8 +13,8 @@ Contract:
   holds one, it releases the ones it took and raises ``WatcherConflict`` naming the run and the
   holder's pid from ``watchers.find_watchers``) and seeds ``state[run_dir]`` with
   ``last_stored_iteration(cfg.output.dir, run_dir)`` (``None`` when nothing is stored). It builds
-  the sinks list: one ``Sink("telegram", ...)`` with ``cfg.sinks.telegram.trigger`` when
-  configured (using ``post``), none otherwise.
+  the sinks list: ``Sink("telegram", ...)`` (using ``post``) and ``Sink("docs", ...)``
+  (``docs.deliver_docs``), each with its table's trigger, for each table configured.
   ``Session.locks`` maps each run dir to its open lock file, held while the run is watched.
   The Telegram sink is a closure, not a ``functools.partial``, so ``repr(session)`` never contains
   the token.
@@ -80,6 +80,7 @@ from typing import IO
 
 from mjlab_video_progress.config import Config, RenderConfig, Trigger
 from mjlab_video_progress.discovery import Run, discover_runs
+from mjlab_video_progress.docs import deliver_docs
 from mjlab_video_progress.exceptions import (
     DiscoveryError,
     GpuError,
@@ -208,6 +209,9 @@ def start(
             deliver_telegram(telegram, token, delivery, post)
 
         sinks.append(Sink("telegram", send, telegram.trigger))
+    if cfg.sinks.docs is not None:
+        docs = cfg.sinks.docs
+        sinks.append(Sink("docs", functools.partial(deliver_docs, docs), docs.trigger))
 
     def discover() -> list[Run]:
         return discover_runs(cfg.watch.log_root, cfg.watch.task, proc_root)
